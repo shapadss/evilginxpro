@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -42,35 +43,71 @@ func generateToken(n int) (string, error) {
 }
 
 // initAuth creates the default admin user on first run if no users exist.
+//
+// The admin username and password come from the WEBAPI_USER and WEBAPI_PASS
+// environment variables (set in .env / docker-compose.yml). If WEBAPI_PASS
+// is empty, a random password is generated and printed once in the logs
+// (legacy behaviour). A password set through WEBAPI_PASS is permanent:
+// it never changes on restart and does not force a password change on
+// first login.
 func (w *WebAPI) initAuth() {
 	users, err := w.db.ListUsers()
-	if err != nil || len(users) == 0 {
-		pass, err := generateToken(16)
+	if err == nil && len(users) > 0 {
+		// At least one user already exists - nothing to bootstrap.
+		return
+	}
+	if err != nil {
+		log.Warning("webapi: could not list users (%v) - bootstrapping admin account", err)
+	}
+
+	username := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
+	if username == "" {
+		username = "admin"
+	}
+
+	pass := os.Getenv("WEBAPI_PASS")
+	generated := false
+	if strings.TrimSpace(pass) == "" {
+		generated = true
+		p, err := generateToken(16)
 		if err != nil {
 			log.Error("webapi: failed to generate admin password: %v", err)
 			return
 		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
-		if err != nil {
-			log.Error("webapi: failed to hash admin password: %v", err)
-			return
-		}
-		user, err := w.db.CreateUser("admin", string(hash), "admin")
-		if err != nil {
-			log.Error("webapi: failed to create admin user: %v", err)
-			return
-		}
-		user.MustChangePassword = true
-		if err := w.db.UpdateUser(user.Id, user); err != nil {
-			log.Error("webapi: failed to mark admin password change as required: %v", err)
-			return
-		}
+		pass = p
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
+	if err != nil {
+		log.Error("webapi: failed to hash admin password: %v", err)
+		return
+	}
+	user, err := w.db.CreateUser(username, string(hash), "admin")
+	if err != nil {
+		log.Error("webapi: failed to create admin user: %v", err)
+		return
+	}
+	// A password chosen in .env is a deliberate choice: no forced change.
+	// A randomly generated one still forces a change after first login.
+	user.MustChangePassword = generated
+	if err := w.db.UpdateUser(user.Id, user); err != nil {
+		log.Error("webapi: failed to mark admin password change as required: %v", err)
+		return
+	}
+	if generated {
 		w.adminPass = pass
 		log.Important("==============================================")
 		log.Important("  Web Admin default credentials:")
-		log.Important("  Username: admin")
+		log.Important("  Username: %s", username)
 		log.Important("  Password: %s", pass)
 		log.Important("  (you will be asked to change it after login)")
+		log.Important("==============================================")
+	} else {
+		log.Important("==============================================")
+		log.Important("  Web Admin credentials:")
+		log.Important("  Username: %s (set by WEBAPI_USER)", username)
+		log.Important("  Password: set by WEBAPI_PASS in your .env file")
+		log.Important("  (login with these - no forced password change)")
 		log.Important("==============================================")
 	}
 }
@@ -234,7 +271,7 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 
 	// recordFailedAttempt increments the rate-limit counter for this IP.
 	// FIX: if the stored counter's window has already expired, reset both
-	// the count and the window first — previously a stale entry could keep
+	// the count and the window first - previously a stale entry could keep
 	// counting failed attempts against a dead timestamp.
 	recordFailedAttempt := func() {
 		attemptTime := time.Now()
@@ -268,7 +305,7 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Successful login — clear rate limit counter
+	// Successful login - clear rate limit counter
 	loginRateLimiter.Delete(clientIP)
 
 	token, err := generateToken(32)
