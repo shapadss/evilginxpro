@@ -22,6 +22,10 @@ services:
       # ---- Full web admin panel (login page, users, stats, lures) ----
       # Port it listens on. Set to "0" to disable it completely.
       - WEBAPI_PORT=${WEBAPI_PORT:-8082}
+      # Admin login for the web admin panel - set in .env, permanent.
+      # If WEBAPI_PASS is empty, a random password is printed in the logs once.
+      - WEBAPI_USER=${WEBAPI_USER:-admin}
+      - WEBAPI_PASS=${WEBAPI_PASS:-}
 
     volumes:
       # phishlet .yml files (seeded from image on first run)
