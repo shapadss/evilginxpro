@@ -483,7 +483,7 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 		// of the database user table's state.
 		log.Info("webapi: login as '%s' with .env credentials - database path %s, using .env authority",
 			payload.Username,
-			map[bool]string{true: "rejected them", false: "did not find the account"}[uerr != nil])
+			map[bool]string{true: "did not find the account", false: "rejected the submitted password"}[uerr != nil])
 		// Best effort: repair the database record so the rest of the panel
 		// logs and user list stay meaningful once the DB layer is healthy.
 		w.repairAdminFromEnv()
