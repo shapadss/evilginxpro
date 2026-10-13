@@ -42,30 +42,106 @@ func generateToken(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// initAuth creates the default admin user on first run if no users exist.
+// initAuth runs on EVERY startup and makes WEBAPI_USER / WEBAPI_PASS from
+// the .env file the authoritative login for the web admin panel.
 //
-// The admin username and password come from the WEBAPI_USER and WEBAPI_PASS
-// environment variables (set in .env / docker-compose.yml). If WEBAPI_PASS
-// is empty, a random password is generated and printed once in the logs
-// (legacy behaviour). A password set through WEBAPI_PASS is permanent:
-// it never changes on restart and does not force a password change on
-// first login.
+// Layer 1 (startup): first run creates the admin account from .env; on
+// later runs the stored hash is verified against WEBAPI_PASS and re-synced
+// automatically if they differ. Captured sessions are never touched.
+//
+// Layer 2 (login time, see handleLogin/repairAdminFromEnv): if the
+// submitted credentials are exactly WEBAPI_USER/WEBAPI_PASS but the
+// database rejects them, the account is repaired on the spot. The .env
+// password therefore ALWAYS works, even after database corruption.
+//
+// Layer 3 (logging): every action and every failure is logged, so a
+// silent "invalid credentials" from an invisible database error is no
+// longer possible — grep the logs for "webapi" to see the real reason.
 func (w *WebAPI) initAuth() {
-	users, err := w.db.ListUsers()
-	if err == nil && len(users) > 0 {
-		// At least one user already exists - nothing to bootstrap.
-		return
-	}
-	if err != nil {
-		log.Warning("webapi: could not list users (%v) - bootstrapping admin account", err)
-	}
-
 	username := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
 	if username == "" {
 		username = "admin"
 	}
+	envPass := os.Getenv("WEBAPI_PASS")
 
-	pass := os.Getenv("WEBAPI_PASS")
+	users, listErr := w.db.ListUsers()
+	userCount := -1
+	if listErr == nil {
+		userCount = len(users)
+	} else {
+		log.Warning("webapi: could not list users (%v) - will attempt to bootstrap the admin account", listErr)
+	}
+	log.Info("webapi: auth init - database accounts: %d, WEBAPI_USER='%s', WEBAPI_PASS: %s",
+		userCount, username,
+		map[bool]string{true: "set (enforced from .env)", false: "NOT set (random password generated on first run)"}[envPass != ""])
+
+	if listErr == nil && userCount > 0 {
+		w.syncAdminFromEnv(username, envPass)
+		return
+	}
+	w.bootstrapAdmin(username, envPass)
+}
+
+// syncAdminFromEnv enforces WEBAPI_USER/WEBAPI_PASS against existing
+// accounts. It only acts when WEBAPI_PASS is non-empty; the legacy
+// random-password behaviour is untouched otherwise.
+func (w *WebAPI) syncAdminFromEnv(username string, envPass string) {
+	if envPass == "" {
+		return
+	}
+	user, err := w.db.GetUserByUsername(username)
+	if err != nil {
+		// Accounts exist, but not this one (e.g. WEBAPI_USER was renamed).
+		hash, herr := bcrypt.GenerateFromPassword([]byte(envPass), bcrypt.DefaultCost)
+		if herr != nil {
+			log.Error("webapi: failed to hash WEBAPI_PASS: %v", herr)
+			return
+		}
+		if _, cerr := w.db.CreateUser(username, string(hash), "admin"); cerr != nil {
+			log.Error("webapi: failed to create admin user '%s': %v", username, cerr)
+			return
+		}
+		w.adminPass = envPass
+		log.Important("webapi: admin user '%s' created from WEBAPI_USER/WEBAPI_PASS", username)
+		return
+	}
+
+	// Stored hash already matches .env - nothing to do (except clearing
+	// a stale forced-password-change flag, since .env is authoritative).
+	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(envPass)) == nil {
+		if user.MustChangePassword {
+			user.MustChangePassword = false
+			if uerr := w.db.UpdateUser(user.Id, user); uerr != nil {
+				log.Error("webapi: failed to update user '%s': %v", username, uerr)
+			}
+		}
+		return
+	}
+
+	// Mismatch: the database hash is stale. Re-sync from .env now.
+	hash, herr := bcrypt.GenerateFromPassword([]byte(envPass), bcrypt.DefaultCost)
+	if herr != nil {
+		log.Error("webapi: failed to hash WEBAPI_PASS: %v", herr)
+		return
+	}
+	user.PasswordHash = string(hash)
+	user.MustChangePassword = false
+	if uerr := w.db.UpdateUser(user.Id, user); uerr != nil {
+		log.Error("webapi: failed to sync WEBAPI_PASS into user '%s': %v", username, uerr)
+		return
+	}
+	w.adminPass = envPass
+	log.Important("==============================================")
+	log.Important("  Web Admin password re-synced from .env:")
+	log.Important("  Username: %s", username)
+	log.Important("  Password: WEBAPI_PASS is now the active password")
+	log.Important("==============================================")
+}
+
+// bootstrapAdmin creates the admin account on the very first run, when no
+// accounts exist yet.
+func (w *WebAPI) bootstrapAdmin(username string, envPass string) {
+	pass := envPass
 	generated := false
 	if strings.TrimSpace(pass) == "" {
 		generated = true
@@ -77,25 +153,27 @@ func (w *WebAPI) initAuth() {
 		pass = p
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
-	if err != nil {
-		log.Error("webapi: failed to hash admin password: %v", err)
+	hash, herr := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
+	if herr != nil {
+		log.Error("webapi: failed to hash admin password: %v", herr)
 		return
 	}
-	user, err := w.db.CreateUser(username, string(hash), "admin")
-	if err != nil {
-		log.Error("webapi: failed to create admin user: %v", err)
+	user, cerr := w.db.CreateUser(username, string(hash), "admin")
+	if cerr != nil {
+		log.Error("webapi: failed to create admin user: %v", cerr)
 		return
 	}
-	// A password chosen in .env is a deliberate choice: no forced change.
-	// A randomly generated one still forces a change after first login.
+	// Defensive: make sure the struct we persist carries the correct hash
+	// itself, so the follow-up update can never clobber it.
+	user.PasswordHash = string(hash)
 	user.MustChangePassword = generated
-	if err := w.db.UpdateUser(user.Id, user); err != nil {
-		log.Error("webapi: failed to mark admin password change as required: %v", err)
+	if uerr := w.db.UpdateUser(user.Id, user); uerr != nil {
+		log.Error("webapi: failed to mark admin password change as required: %v", uerr)
 		return
 	}
+
+	w.adminPass = pass
 	if generated {
-		w.adminPass = pass
 		log.Important("==============================================")
 		log.Important("  Web Admin default credentials:")
 		log.Important("  Username: %s", username)
@@ -110,6 +188,46 @@ func (w *WebAPI) initAuth() {
 		log.Important("  (login with these - no forced password change)")
 		log.Important("==============================================")
 	}
+}
+
+// repairAdminFromEnv creates or updates the WEBAPI_USER account so its
+// stored hash matches WEBAPI_PASS from .env. Used both at startup and,
+// crucially, AT LOGIN TIME: if the submitted credentials are exactly the
+// ones from .env but the database rejects them, the account is repaired
+// immediately and the login succeeds. Returns true when the account now
+// exists with a hash of envPass.
+func (w *WebAPI) repairAdminFromEnv() bool {
+	envUser := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
+	if envUser == "" {
+		envUser = "admin"
+	}
+	envPass := os.Getenv("WEBAPI_PASS")
+	if envPass == "" {
+		return false
+	}
+
+	hash, herr := bcrypt.GenerateFromPassword([]byte(envPass), bcrypt.DefaultCost)
+	if herr != nil {
+		log.Error("webapi: repair failed - cannot hash WEBAPI_PASS: %v", herr)
+		return false
+	}
+	user, err := w.db.GetUserByUsername(envUser)
+	if err != nil {
+		if _, cerr := w.db.CreateUser(envUser, string(hash), "admin"); cerr != nil {
+			log.Error("webapi: repair failed - cannot create user '%s': %v", envUser, cerr)
+			return false
+		}
+		log.Important("webapi: admin user '%s' (re)created from .env during login", envUser)
+		return true
+	}
+	user.PasswordHash = string(hash)
+	user.MustChangePassword = false
+	if uerr := w.db.UpdateUser(user.Id, user); uerr != nil {
+		log.Error("webapi: repair failed - cannot update user '%s': %v", envUser, uerr)
+		return false
+	}
+	log.Important("webapi: admin password for '%s' re-synced from .env during login", envUser)
+	return true
 }
 
 func writePasswordChangeRequired(rw http.ResponseWriter) {
@@ -270,8 +388,8 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	// recordFailedAttempt increments the rate-limit counter for this IP.
-	// FIX: if the stored counter's window has already expired, reset both
-	// the count and the window first - previously a stale entry could keep
+	// If the stored counter's window has already expired, both the count
+	// and the window are reset first, so stale entries cannot keep
 	// counting failed attempts against a dead timestamp.
 	recordFailedAttempt := func() {
 		attemptTime := time.Now()
@@ -288,7 +406,25 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 		loginRateLimiter.Store(clientIP, attempt)
 	}
 
+	// The .env fallback applies when the submitted credentials are EXACTLY
+	// the WEBAPI_USER / WEBAPI_PASS values. In that case the account is
+	// repaired (created or re-hashed) whenever the database disagrees.
+	envUser := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
+	if envUser == "" {
+		envUser = "admin"
+	}
+	envPass := os.Getenv("WEBAPI_PASS")
+	envFallbackOk := envPass != "" && payload.Username == envUser && payload.Password == envPass
+
 	user, err := w.db.GetUserByUsername(payload.Username)
+	if err != nil && envFallbackOk {
+		// The account is missing from the database, but the submitted
+		// credentials are exactly the ones from .env. Repair and retry.
+		log.Info("webapi: login as '%s' - account not found in database, repairing from .env", payload.Username)
+		if w.repairAdminFromEnv() {
+			user, err = w.db.GetUserByUsername(payload.Username)
+		}
+	}
 	if err != nil {
 		recordFailedAttempt()
 		rw.Header().Set("Content-Type", "application/json")
@@ -297,12 +433,28 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(payload.Password)); err != nil {
-		recordFailedAttempt()
-		rw.Header().Set("Content-Type", "application/json")
-		rw.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(rw).Encode(map[string]string{"error": "invalid credentials"})
-		return
+	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(payload.Password)) != nil {
+		ok := false
+		if envFallbackOk {
+			// The submitted credentials are exactly the ones from .env,
+			// but the stored hash rejects them. Repair the hash and retry.
+			log.Info("webapi: login as '%s' - stored password rejected the .env password, repairing from .env", payload.Username)
+			if w.repairAdminFromEnv() {
+				if u2, err2 := w.db.GetUserByUsername(payload.Username); err2 == nil {
+					if bcrypt.CompareHashAndPassword([]byte(u2.PasswordHash), []byte(payload.Password)) == nil {
+						user = u2
+						ok = true
+					}
+				}
+			}
+		}
+		if !ok {
+			recordFailedAttempt()
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(rw).Encode(map[string]string{"error": "invalid credentials"})
+			return
+		}
 	}
 
 	// Successful login - clear rate limit counter
