@@ -457,7 +457,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
                                     session.RemoteAddr = remote_addr
                                     session.UserAgent = req.Header.Get("User-Agent")
-                                    session.Cmsgid = "req.Header.Get()"
+                                    session.Cmsgid = ""
                                     session.RedirectURL = pl.RedirectUrl
                                     if l.RedirectUrl != "" {
                                         session.RedirectURL = l.RedirectUrl
