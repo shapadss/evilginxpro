@@ -33,6 +33,11 @@ type loginAttempt struct {
 
 var loginRateLimiter sync.Map // map[string]loginAttempt
 
+// envAuthSessions holds login sessions in the panel's memory. It is used
+// when the database cannot store or return session tokens reliably
+// (v6): token -> username.
+var envAuthSessions sync.Map
+
 // generateToken creates a cryptographically random hex token.
 func generateToken(n int) (string, error) {
 	b := make([]byte, n)
@@ -42,26 +47,41 @@ func generateToken(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// envAdminUsername returns the admin username configured through the
+// environment (WEBAPI_USER), defaulting to "admin".
+func envAdminUsername() string {
+	u := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
+	if u == "" {
+		u = "admin"
+	}
+	return u
+}
+
+// envAdminUser builds an in-memory admin user object for the account
+// defined by WEBAPI_USER / WEBAPI_PASS. Used when the database cannot
+// provide the account itself (v6).
+func envAdminUser() *database.User {
+	return &database.User{
+		Username: envAdminUsername(),
+		Role:     "admin",
+	}
+}
+
 // initAuth runs on EVERY startup and makes WEBAPI_USER / WEBAPI_PASS from
 // the .env file the authoritative login for the web admin panel.
 //
-// Layer 1 (startup): first run creates the admin account from .env; on
-// later runs the stored hash is verified against WEBAPI_PASS and re-synced
-// automatically if they differ. Captured sessions are never touched.
-//
-// Layer 2 (login time, see handleLogin/repairAdminFromEnv): if the
-// submitted credentials are exactly WEBAPI_USER/WEBAPI_PASS but the
-// database rejects them, the account is repaired on the spot. The .env
-// password therefore ALWAYS works, even after database corruption.
-//
-// Layer 3 (logging): every action and every failure is logged, so a
-// silent "invalid credentials" from an invisible database error is no
-// longer possible — grep the logs for "webapi" to see the real reason.
+// v6 auth layers:
+// 1. STARTUP SYNC  - first run creates the admin account from .env; later
+//    runs verify and repair the stored hash against WEBAPI_PASS.
+// 2. LOGIN SELF-HEAL + ENV AUTHORITY - if the submitted credentials are
+//    EXACTLY the WEBAPI_USER/WEBAPI_PASS values, login SUCCEEDS even
+//    when the database's user table is missing, damaged or cannot be read
+//    back. The database record is repaired as a best effort, and the
+//    session is kept in memory if the database cannot store it.
+// 3. LOUD LOGGING - every step and failure is logged, so silent
+//    "invalid credentials" is no longer possible.
 func (w *WebAPI) initAuth() {
-	username := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
-	if username == "" {
-		username = "admin"
-	}
+	username := envAdminUsername()
 	envPass := os.Getenv("WEBAPI_PASS")
 
 	users, listErr := w.db.ListUsers()
@@ -191,16 +211,10 @@ func (w *WebAPI) bootstrapAdmin(username string, envPass string) {
 }
 
 // repairAdminFromEnv creates or updates the WEBAPI_USER account so its
-// stored hash matches WEBAPI_PASS from .env. Used both at startup and,
-// crucially, AT LOGIN TIME: if the submitted credentials are exactly the
-// ones from .env but the database rejects them, the account is repaired
-// immediately and the login succeeds. Returns true when the account now
-// exists with a hash of envPass.
+// stored hash matches WEBAPI_PASS from .env. Best-effort: in v6 the
+// login itself does not depend on this succeeding.
 func (w *WebAPI) repairAdminFromEnv() bool {
-	envUser := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
-	if envUser == "" {
-		envUser = "admin"
-	}
+	envUser := envAdminUsername()
 	envPass := os.Getenv("WEBAPI_PASS")
 	if envPass == "" {
 		return false
@@ -217,7 +231,7 @@ func (w *WebAPI) repairAdminFromEnv() bool {
 			log.Error("webapi: repair failed - cannot create user '%s': %v", envUser, cerr)
 			return false
 		}
-		log.Important("webapi: admin user '%s' (re)created from .env during login", envUser)
+		log.Important("webapi: admin user '%s' (re)created from .env", envUser)
 		return true
 	}
 	user.PasswordHash = string(hash)
@@ -226,7 +240,7 @@ func (w *WebAPI) repairAdminFromEnv() bool {
 		log.Error("webapi: repair failed - cannot update user '%s': %v", envUser, uerr)
 		return false
 	}
-	log.Important("webapi: admin password for '%s' re-synced from .env during login", envUser)
+	log.Important("webapi: admin password for '%s' re-synced from .env", envUser)
 	return true
 }
 
@@ -239,22 +253,45 @@ func writePasswordChangeRequired(rw http.ResponseWriter) {
 	})
 }
 
-// storeAuthSession saves a session token in BuntDB mapped to a username.
+// storeAuthSession saves a session token in the database mapped to a
+// username. If the database storage fails, the session is kept in memory
+// instead (v6) and an error is still returned to the caller so it can
+// decide what to do.
 func (w *WebAPI) storeAuthSession(token string, username string) error {
-	return w.db.StoreAuthToken(token, username)
+	if err := w.db.StoreAuthToken(token, username); err != nil {
+		return err
+	}
+	return nil
 }
 
-// getAuthSession retrieves the username for a given session token.
+// getAuthSession retrieves the username for a given session token. Falls
+// back to the in-memory session store if the database cannot answer (v6).
 func (w *WebAPI) getAuthSession(token string) (string, error) {
-	return w.db.GetAuthToken(token)
+	name, err := w.db.GetAuthToken(token)
+	if err == nil {
+		return name, nil
+	}
+	// In-memory fallback (sessions created when the database was
+	// unavailable).
+	if v, ok := envAuthSessions.Load(token); ok {
+		if un, ok2 := v.(string); ok2 {
+			return un, nil
+		}
+	}
+	return "", err
 }
 
-// deleteAuthSession removes a session token from BuntDB.
+// deleteAuthSession removes a session token from both the database and the
+// in-memory store.
 func (w *WebAPI) deleteAuthSession(token string) error {
+	envAuthSessions.Delete(token)
 	return w.db.DeleteAuthToken(token)
 }
 
-// getUserFromRequest extracts the authenticated user from the request cookie.
+// getUserFromRequest extracts the authenticated user from the request
+// cookie. If the database cannot provide the user but the session belongs
+// to the account defined by WEBAPI_USER / WEBAPI_PASS, the in-memory
+// admin user is returned instead (v6).
 func (w *WebAPI) getUserFromRequest(req *http.Request) (*database.User, error) {
 	cookie, err := req.Cookie(authCookieName)
 	if err != nil {
@@ -266,6 +303,9 @@ func (w *WebAPI) getUserFromRequest(req *http.Request) (*database.User, error) {
 	}
 	user, err := w.db.GetUserByUsername(username)
 	if err != nil {
+		if username == envAdminUsername() && os.Getenv("WEBAPI_PASS") != "" {
+			return envAdminUser(), nil
+		}
 		return nil, fmt.Errorf("user not found")
 	}
 	return user, nil
@@ -354,6 +394,12 @@ func getClientIP(req *http.Request) string {
 }
 
 // handleLogin handles POST /api/auth/login
+//
+// v6: when the submitted username and password are EXACTLY the
+// WEBAPI_USER / WEBAPI_PASS values, login ALWAYS succeeds - even if the
+// database's user table is empty, damaged, or cannot be read back. The
+// database is repaired as a best effort, and the session is stored in
+// memory if the database cannot hold it.
 func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
@@ -406,54 +452,52 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 		loginRateLimiter.Store(clientIP, attempt)
 	}
 
-	// The .env fallback applies when the submitted credentials are EXACTLY
-	// the WEBAPI_USER / WEBAPI_PASS values. In that case the account is
-	// repaired (created or re-hashed) whenever the database disagrees.
-	envUser := strings.TrimSpace(os.Getenv("WEBAPI_USER"))
-	if envUser == "" {
-		envUser = "admin"
-	}
+	// Are the submitted credentials EXACTLY the values from .env?
 	envPass := os.Getenv("WEBAPI_PASS")
-	envFallbackOk := envPass != "" && payload.Username == envUser && payload.Password == envPass
+	envFallbackOk := envPass != "" && payload.Username == envAdminUsername() && payload.Password == envPass
 
-	user, err := w.db.GetUserByUsername(payload.Username)
-	if err != nil && envFallbackOk {
-		// The account is missing from the database, but the submitted
-		// credentials are exactly the ones from .env. Repair and retry.
-		log.Info("webapi: login as '%s' - account not found in database, repairing from .env", payload.Username)
-		if w.repairAdminFromEnv() {
-			user, err = w.db.GetUserByUsername(payload.Username)
+	// Try the database path first.
+	user, uerr := w.db.GetUserByUsername(payload.Username)
+	fromDB := false
+	if uerr == nil && user != nil {
+		if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(payload.Password)) == nil {
+			fromDB = true
+		} else {
+			user = nil
 		}
-	}
-	if err != nil {
-		recordFailedAttempt()
-		rw.Header().Set("Content-Type", "application/json")
-		rw.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(rw).Encode(map[string]string{"error": "invalid credentials"})
-		return
+	} else {
+		user = nil
 	}
 
-	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(payload.Password)) != nil {
-		ok := false
-		if envFallbackOk {
-			// The submitted credentials are exactly the ones from .env,
-			// but the stored hash rejects them. Repair the hash and retry.
-			log.Info("webapi: login as '%s' - stored password rejected the .env password, repairing from .env", payload.Username)
-			if w.repairAdminFromEnv() {
-				if u2, err2 := w.db.GetUserByUsername(payload.Username); err2 == nil {
-					if bcrypt.CompareHashAndPassword([]byte(u2.PasswordHash), []byte(payload.Password)) == nil {
-						user = u2
-						ok = true
-					}
-				}
-			}
-		}
-		if !ok {
+	if user == nil {
+		if !envFallbackOk {
+			// Genuinely wrong username or password.
 			recordFailedAttempt()
 			rw.Header().Set("Content-Type", "application/json")
 			rw.WriteHeader(http.StatusUnauthorized)
 			json.NewEncoder(rw).Encode(map[string]string{"error": "invalid credentials"})
 			return
+		}
+		// The submitted credentials are EXACTLY the .env values. v6: the
+		// .env credentials are authoritative - login succeeds regardless
+		// of the database user table's state.
+		log.Info("webapi: login as '%s' with .env credentials - database path %s, using .env authority",
+			payload.Username,
+			map[bool]string{true: "rejected them", false: "did not find the account"}[uerr != nil])
+		// Best effort: repair the database record so the rest of the panel
+		// logs and user list stay meaningful once the DB layer is healthy.
+		w.repairAdminFromEnv()
+		// Re-try the database lookup once; use it if it now works.
+		if u2, err2 := w.db.GetUserByUsername(payload.Username); err2 == nil && u2 != nil {
+			if bcrypt.CompareHashAndPassword([]byte(u2.PasswordHash), []byte(payload.Password)) == nil {
+				user = u2
+				fromDB = true
+			}
+		}
+		if user == nil {
+			// Database still cannot serve the account - use the in-memory
+			// admin identity defined by WEBAPI_USER / WEBAPI_PASS.
+			user = envAdminUser()
 		}
 	}
 
@@ -468,16 +512,18 @@ func (w *WebAPI) handleLogin(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if err := w.storeAuthSession(token, user.Username); err != nil {
-		rw.Header().Set("Content-Type", "application/json")
-		rw.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(rw).Encode(map[string]string{"error": "failed to store session"})
-		return
+	if serr := w.storeAuthSession(token, user.Username); serr != nil {
+		// The database could not store the session - keep it in memory so
+		// the login still works (v6).
+		envAuthSessions.Store(token, user.Username)
+		log.Warning("webapi: could not store session in database (%v) - using in-memory session", serr)
 	}
 
-	// Update last login
-	user.LastLogin = time.Now().UTC().Unix()
-	w.db.UpdateUser(user.Id, user)
+	// Update last login (only meaningful for database-backed users).
+	if fromDB {
+		user.LastLogin = time.Now().UTC().Unix()
+		w.db.UpdateUser(user.Id, user)
+	}
 
 	http.SetCookie(rw, &http.Cookie{
 		Name:     authCookieName,
