@@ -33,6 +33,15 @@ func NewDatabase(path string) (*Database, error) {
 	}
 
 	d.sessionsInit()
+	// v7 FIX: these two calls were defined but never called. Without
+	// them the users:* and audit:* indexes are never created, so user and
+	// audit records are written but can never be read back (every login
+	// failed with "invalid credentials" and the user list stayed empty
+	// even though data.db kept growing). CreateIndex is safe to call on
+	// every open: if the index already exists in the file the error is
+	// discarded, exactly like sessionsInit already does.
+	d.usersInit()
+	d.auditInit()
 
 	d.db.Shrink()
 	return d, nil
@@ -269,7 +278,10 @@ func (d *Database) MarkSessionReviewed(id int) error {
     if err != nil {
         return err
     }
-    // Add a Reviewed field update - we'll mark it in the UpdateTime
+    // v7 FIX: the Reviewed field existed in the Session struct but was
+    // never set, so the panel's "mark reviewed" button only silently
+    // bumped the timestamp. Now it actually marks the session.
+    s.Reviewed = true
     s.UpdateTime = time.Now().UTC().Unix()
     return d.sessionsUpdate(id, s)
 }
