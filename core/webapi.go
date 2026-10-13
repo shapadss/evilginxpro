@@ -144,7 +144,7 @@ func (w *WebAPI) Start(port int) {
 	// FIX 2 (was your item (c)): bind to 0.0.0.0 instead of 127.0.0.1,
 	// so the panel is reachable from outside the container/host.
 	// ------------------------------------------------------------------
-	log.Info("Starting Web Admin API at http://0.0.0.0:%d (login: use the admin password printed above, then change it)", port)
+	log.Info("Starting Web Admin API at http://0.0.0.0:%d (login: username and password come from WEBAPI_USER / WEBAPI_PASS in .env)", port)
 	go func() {
 		if err := http.ListenAndServe(fmt.Sprintf("0.0.0.0:%d", port), securityHeaders(mux)); err != nil {
 			// FIX 3: previously the listener error was silently discarded —
