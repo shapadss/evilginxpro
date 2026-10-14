@@ -66,7 +66,7 @@ func main() {
 	// ENVIRONMENT VARIABLE OVERRIDES (used by Docker)
 	// ------------------------------------------------------------------------
 	// These run AFTER flag parsing:
-	//   DASHBOARD_ADDR   -> simple dashboard listen address (e.g. "0.0.0.0:5000"). "" disables it.
+	//   DASHBOARD_ADDR   -> simple dashboard listen address (e.g., "0.0.0.0:5000"). "" disables it.
 	//   DASHBOARD_USER   -> simple dashboard username
 	//   DASHBOARD_PASS   -> simple dashboard password (empty = no auth)
 	//   DASHBOARD_ENABLED-> "false"/"0"/"no"/"off" turns the simple dashboard off
@@ -261,6 +261,18 @@ func main() {
 	// Start the Telegram notification queue
 	core.GetTelegramQueue().Start()
 	defer core.GetTelegramQueue().Stop()
+
+	// ------------------------------------------------------------------------
+	// NEW: Session retention cleaner and automatic database backups.
+	// Both are no-ops unless enabled through environment variables:
+	//   SESSION_RETENTION_DAYS=N  enables the cleaner (0/unset = off)
+	//   BACKUP_ENABLED=0           disables backups (default = on)
+	// ------------------------------------------------------------------------
+	sessionCleaner := core.StartSessionCleanup(db)
+	defer sessionCleaner.Stop()
+
+	autoBackup := core.StartAutoBackup(filepath.Join(*cfg_dir, "data.db"))
+	defer autoBackup.Stop()
 
 	// ------------------------------------------------------------------------
 	// Web Admin panel (webapi) — the fancy dashboard:
