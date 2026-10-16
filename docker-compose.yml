@@ -23,13 +23,16 @@ services:
       - WEBAPI_PORT=${WEBAPI_PORT:-8082}
       - WEBAPI_USER=${WEBAPI_USER:-admin}
       - WEBAPI_PASS=${WEBAPI_PASS:-}
-      # ---- NEW: visitor arrival alerts, bot filtering, retention, backups ----
+      # ---- v8: visitor arrival alerts, bot filtering, retention, backups ----
       - VISITOR_ALERTS=${VISITOR_ALERTS:-true}
       - BOT_FILTER=${BOT_FILTER:-true}
       - SESSION_RETENTION_DAYS=${SESSION_RETENTION_DAYS:-0}
       - BACKUP_ENABLED=${BACKUP_ENABLED:-true}
       - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-6}
       - BACKUP_KEEP=${BACKUP_KEEP:-10}
+      # ---- CSS randomization: true = per-page-load anti-screenshot color
+      # shift; false = victims see the website's real colors ----
+      - CSS_RANDOMIZATION=${CSS_RANDOMIZATION:-true}
 
     volumes:
       # phishlet .yml files (seeded from image on first run)
