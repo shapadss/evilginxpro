@@ -1,4 +1,4 @@
-# 🔥 EVILGINX PRO UPDATE — NEW EDITION
+#    🔥 EVILGINX PRO UPDATE — NEW EDITION
 
 ## The Most Feature-Complete, Evilginx Open Source By t.me/officialmonsterz
 
