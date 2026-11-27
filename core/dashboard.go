@@ -1,8 +1,6 @@
 // Package core provides the core functionality for Evilginx2.
 // This file implements a web-based dashboard for viewing captured
 // sessions with search, filter, export, and dark mode support.
-//
-// Telegram Edition by @officialmonsterz (https://t.me/officialmonsterz)
 package core
 
 import (
@@ -145,7 +143,7 @@ func (ds *DashboardServer) handleDashboard(w http.ResponseWriter, r *http.Reques
 	tmpl := template.Must(template.New("dashboard").Parse(dashboardHTML))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	tmpl.Execute(w, map[string]string{
-		"Title": "Evilginx2 Dashboard — Telegram Edition by @officialmonsterz",
+		"Title": "Evilginx2 Dashboard",
 	})
 }
 
@@ -165,6 +163,7 @@ func (ds *DashboardServer) handleAPISessions(w http.ResponseWriter, r *http.Requ
 
 	searchQuery := strings.ToLower(r.URL.Query().Get("search"))
 	phishletFilter := r.URL.Query().Get("phishlet")
+	countryFilter := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("country")))
 	limitStr := r.URL.Query().Get("limit")
 	offsetStr := r.URL.Query().Get("offset")
 
@@ -186,11 +185,18 @@ func (ds *DashboardServer) handleAPISessions(w http.ResponseWriter, r *http.Requ
 		if phishletFilter != "" && s.Phishlet != phishletFilter {
 			continue
 		}
+		if countryFilter != "" && strings.ToUpper(s.GeoCountryCode) != countryFilter {
+			continue
+		}
 		if searchQuery != "" {
 			if !strings.Contains(strings.ToLower(s.Username), searchQuery) &&
 				!strings.Contains(strings.ToLower(s.Password), searchQuery) &&
 				!strings.Contains(strings.ToLower(s.Phishlet), searchQuery) &&
-				!strings.Contains(strings.ToLower(s.RemoteAddr), searchQuery) {
+				!strings.Contains(strings.ToLower(s.RemoteAddr), searchQuery) &&
+				!strings.Contains(strings.ToLower(s.GeoCountry), searchQuery) &&
+				!strings.Contains(strings.ToLower(s.GeoCountryCode), searchQuery) &&
+				!strings.Contains(strings.ToLower(s.GeoCity), searchQuery) &&
+				!strings.Contains(strings.ToLower(s.GeoISP), searchQuery) {
 				continue
 			}
 		}
@@ -215,6 +221,7 @@ func (ds *DashboardServer) handleAPISessions(w http.ResponseWriter, r *http.Requ
 		"offset":    offset,
 		"limit":     limit,
 		"phishlets": ds.getPhishletNames(),
+		"countries": ds.getCountryList(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -302,11 +309,19 @@ func (ds *DashboardServer) handleExportSessions(w http.ResponseWriter, r *http.R
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=sessions_%d.csv", time.Now().Unix()))
 		writer := csv.NewWriter(w)
 		defer writer.Flush()
-		writer.Write([]string{"ID", "Phishlet", "Username", "Password", "Remote Address", "User-Agent", "Landing URL", "Created (UTC)"})
+		writer.Write([]string{
+			"ID", "Phishlet", "Username", "Password", "Remote Address",
+			"Country Code", "Country", "City", "ISP", "ASN", "Latitude", "Longitude",
+			"VPN", "Proxy", "Datacenter",
+			"User-Agent", "Landing URL", "Created (UTC)",
+		})
 		for _, s := range ds.sessions {
 			writer.Write([]string{
-				strconv.Itoa(s.Id), s.Phishlet, s.Username, s.Password,
-				s.RemoteAddr, s.UserAgent, s.LandingURL,
+				strconv.Itoa(s.Id), s.Phishlet, s.Username, s.Password, s.RemoteAddr,
+				s.GeoCountryCode, s.GeoCountry, s.GeoCity, s.GeoISP, s.GeoASN,
+				strconv.FormatFloat(s.GeoLat, 'f', 4, 64), strconv.FormatFloat(s.GeoLon, 'f', 4, 64),
+				strconv.FormatBool(s.GeoIsVPN), strconv.FormatBool(s.GeoIsProxy), strconv.FormatBool(s.GeoIsDatacenter),
+				s.UserAgent, s.LandingURL,
 				time.Unix(s.CreateTime, 0).UTC().Format("2006-01-02 15:04:05"),
 			})
 		}
@@ -340,8 +355,34 @@ func (ds *DashboardServer) getPhishletNames() []string {
 	return result
 }
 
+// getCountryList returns the distinct captured countries for the filter dropdown.
+func (ds *DashboardServer) getCountryList() []map[string]string {
+	seen := make(map[string]string)
+	for _, s := range ds.sessions {
+		if s.GeoCountryCode == "" {
+			continue
+		}
+		code := strings.ToUpper(s.GeoCountryCode)
+		name := s.GeoCountry
+		if name == "" {
+			name = code
+		}
+		seen[code] = name
+	}
+	codes := make([]string, 0, len(seen))
+	for c := range seen {
+		codes = append(codes, c)
+	}
+	sort.Strings(codes)
+
+	out := make([]map[string]string, 0, len(codes))
+	for _, c := range codes {
+		out = append(out, map[string]string{"code": c, "name": seen[c]})
+	}
+	return out
+}
+
 // dashboardHTML is the embedded HTML template with dark mode, search, and export.
-// Telegram Edition by @officialmonsterz
 const dashboardHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -355,6 +396,9 @@ const dashboardHTML = `<!DOCTYPE html>
             --accent: #4a90d9; --accent-hover: #357abd;
             --success: #27ae60; --danger: #e74c3c;
             --table-stripe: #f9f9f9; --table-hover: #eef5ff; --input-bg: #ffffff;
+            --chip-bg: #eef2ff; --chip-fg: #3730a3;
+            --vpn-bg: #fef3c7; --vpn-fg: #92400e;
+            --dc-bg: #e0e7ff; --dc-fg: #3730a3;
         }
         @media (prefers-color-scheme: dark) {
             :root {
@@ -363,6 +407,9 @@ const dashboardHTML = `<!DOCTYPE html>
                 --accent: #6c63ff; --accent-hover: #5a52d5;
                 --success: #2ecc71; --danger: #e74c3c;
                 --table-stripe: #1a1a30; --table-hover: #252550; --input-bg: #1a1a2e;
+                --chip-bg: #312e81; --chip-fg: #c7d2fe;
+                --vpn-bg: #78350f; --vpn-fg: #fde68a;
+                --dc-bg: #1e1b4b; --dc-fg: #c7d2fe;
             }
         }
         .dark-mode {
@@ -371,6 +418,9 @@ const dashboardHTML = `<!DOCTYPE html>
             --accent: #6c63ff; --accent-hover: #5a52d5;
             --success: #2ecc71; --danger: #e74c3c;
             --table-stripe: #1a1a30; --table-hover: #252550; --input-bg: #1a1a2e;
+            --chip-bg: #312e81; --chip-fg: #c7d2fe;
+            --vpn-bg: #78350f; --vpn-fg: #fde68a;
+            --dc-bg: #1e1b4b; --dc-fg: #c7d2fe;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
@@ -386,9 +436,6 @@ const dashboardHTML = `<!DOCTYPE html>
         }
         .header h1 { font-size: 22px; }
         .header-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-        .header-credit { font-size: 11px; color: var(--text-secondary); }
-        .header-credit a { color: var(--accent); text-decoration: none; }
-        .header-credit a:hover { text-decoration: underline; }
         .btn {
             padding: 8px 16px; border: 1px solid var(--border); border-radius: 6px;
             background: var(--bg-card); color: var(--text); cursor: pointer;
@@ -439,6 +486,22 @@ const dashboardHTML = `<!DOCTYPE html>
         .badge-phishlet { background: var(--accent); color: #fff; }
         .badge-tokens { background: var(--success); color: #fff; }
         .badge-notokens { background: var(--text-secondary); color: #fff; }
+        .badge-country {
+            display: inline-block; padding: 2px 8px; border-radius: 12px;
+            font-size: 11px; font-weight: 600; background: var(--chip-bg); color: var(--chip-fg);
+            white-space: nowrap;
+        }
+        .geo-vpn, .geo-dc {
+            display: inline-block; margin-left: 4px; padding: 1px 5px;
+            border-radius: 8px; font-size: 10px; font-weight: 700;
+        }
+        .geo-vpn { background: var(--vpn-bg); color: var(--vpn-fg); }
+        .geo-dc { background: var(--dc-bg); color: var(--dc-fg); }
+        .geo-none { color: var(--text-secondary); }
+        .geo-block {
+            background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+            padding: 10px 14px; font-size: 13px; line-height: 1.7; margin-bottom: 10px;
+        }
         .pagination {
             display: flex; justify-content: center; gap: 10px; margin-top: 15px; align-items: center;
         }
@@ -478,7 +541,6 @@ const dashboardHTML = `<!DOCTYPE html>
         <div class="header">
             <div>
                 <h1>Evilginx2 Dashboard</h1>
-                <div class="header-credit">Telegram Edition by <a href="https://t.me/officialmonsterz" target="_blank">@officialmonsterz</a></div>
             </div>
             <div class="header-controls">
                 <button class="btn" onclick="toggleDarkMode()" id="darkToggle">Dark Mode</button>
@@ -496,15 +558,22 @@ const dashboardHTML = `<!DOCTYPE html>
                 <div class="value" id="uniquePhishlets">0</div>
             </div>
             <div class="stat-card">
+                <div class="label">Countries</div>
+                <div class="value" id="countryCount">0</div>
+            </div>
+            <div class="stat-card">
                 <div class="label">Displayed</div>
                 <div class="value" id="displayedCount">0</div>
             </div>
         </div>
 
         <div class="controls">
-            <input type="text" id="searchInput" placeholder="Search username, password, phishlet, IP..." oninput="applyFilters()">
+            <input type="text" id="searchInput" placeholder="Search username, password, phishlet, IP, country..." oninput="applyFilters()">
             <select id="phishletFilter" onchange="applyFilters()">
                 <option value="">All Phishlets</option>
+            </select>
+            <select id="countryFilter" onchange="applyFilters()">
+                <option value="">All Countries</option>
             </select>
             <button class="btn btn-success" onclick="exportCSV()">Export CSV</button>
             <button class="btn btn-primary" onclick="exportJSON()">Export JSON</button>
@@ -514,6 +583,7 @@ const dashboardHTML = `<!DOCTYPE html>
         <div id="sessionDetail" class="session-detail" style="display:none;">
             <h3>Session Detail</h3>
             <button class="btn btn-danger" onclick="hideDetail()" style="float:right;margin-top:-30px;">Close</button>
+            <div id="sessionDetailGeo" class="geo-block" style="display:none;"></div>
             <pre id="sessionDetailContent"></pre>
         </div>
 
@@ -525,13 +595,14 @@ const dashboardHTML = `<!DOCTYPE html>
                     <th onclick="sortSessions('username')">Username</th>
                     <th onclick="sortSessions('password')">Password</th>
                     <th onclick="sortSessions('remoteaddr')">IP Address</th>
+                    <th onclick="sortSessions('geo_country')">Country</th>
                     <th>Tokens</th>
                     <th onclick="sortSessions('createtime')">Created</th>
                     <th>Actions</th>
                 </tr>
             </thead>
             <tbody id="sessionsBody">
-                <tr><td colspan="8" class="empty-state">Loading sessions...</td></tr>
+                <tr><td colspan="9" class="empty-state">Loading sessions...</td></tr>
             </tbody>
         </table>
 
@@ -552,6 +623,49 @@ const dashboardHTML = `<!DOCTYPE html>
         let sortAsc = false;
         let autoRefreshInterval = setInterval(refreshSessions, 5000);
 
+        function flagFromCode(cc) {
+            if (!cc || cc.length !== 2) return '';
+            cc = cc.toUpperCase();
+            const base = 0x1F1E6;
+            return String.fromCodePoint(
+                base + cc.charCodeAt(0) - 65,
+                base + cc.charCodeAt(1) - 65
+            );
+        }
+
+        // escapers: escapeHtml for element text, attrEsc for attribute values.
+        // escapeHtml alone leaves double quotes intact, which breaks a title=""
+        // attribute if a country or city name contains one.
+        function escapeHtml(str) {
+            const div = document.createElement('div');
+            div.textContent = str;
+            return div.innerHTML;
+        }
+
+        function attrEsc(str) {
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        function countryCell(s) {
+            const cc = (s.geo_country_code || '').toUpperCase();
+            const name = s.geo_country || '';
+            if (!cc && !name) return '<span class="geo-none">-</span>';
+            const flag = flagFromCode(cc);
+            const label = name || cc;
+            let title = label;
+            if (s.geo_city) title += ' / ' + s.geo_city;
+            if (s.geo_isp) title += ' / ' + s.geo_isp;
+            let out = '<span class="badge-country" title="' + attrEsc(title) + '">' +
+                (flag ? flag + ' ' : '') + escapeHtml(label) + '</span>';
+            if (s.geo_vpn) out += '<span class="geo-vpn">VPN</span>';
+            if (s.geo_datacenter) out += '<span class="geo-dc">DC</span>';
+            return out;
+        }
+
         function applyFilters() {
             currentPage = 0;
             renderSessions();
@@ -560,14 +674,20 @@ const dashboardHTML = `<!DOCTYPE html>
         function renderSessions() {
             const search = document.getElementById('searchInput').value.toLowerCase();
             const phishletFilter = document.getElementById('phishletFilter').value;
+            const countryFilter = document.getElementById('countryFilter').value;
 
             let filtered = allSessions.filter(s => {
                 if (phishletFilter && s.phishlet !== phishletFilter) return false;
+                if (countryFilter && (s.geo_country_code || '').toUpperCase() !== countryFilter) return false;
                 if (search) {
                     return (s.username || '').toLowerCase().includes(search) ||
                            (s.password || '').toLowerCase().includes(search) ||
                            (s.phishlet || '').toLowerCase().includes(search) ||
-                           (s.remote_addr || '').toLowerCase().includes(search);
+                           (s.remote_addr || '').toLowerCase().includes(search) ||
+                           (s.geo_country || '').toLowerCase().includes(search) ||
+                           (s.geo_country_code || '').toLowerCase().includes(search) ||
+                           (s.geo_city || '').toLowerCase().includes(search) ||
+                           (s.geo_isp || '').toLowerCase().includes(search);
                 }
                 return true;
             });
@@ -585,6 +705,8 @@ const dashboardHTML = `<!DOCTYPE html>
             document.getElementById('totalSessions').textContent = allSessions.length;
             const phishlets = new Set(allSessions.map(s => s.phishlet));
             document.getElementById('uniquePhishlets').textContent = phishlets.size;
+            const countries = new Set(allSessions.map(s => (s.geo_country_code || '').toUpperCase()).filter(Boolean));
+            document.getElementById('countryCount').textContent = countries.size;
             document.getElementById('displayedCount').textContent = filtered.length;
 
             const start = currentPage * pageSize;
@@ -594,7 +716,7 @@ const dashboardHTML = `<!DOCTYPE html>
 
             const tbody = document.getElementById('sessionsBody');
             if (pageData.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="8" class="empty-state"><h2>No sessions found</h2><p>Waiting for captures...</p></td></tr>';
+                tbody.innerHTML = '<tr><td colspan="9" class="empty-state"><h2>No sessions found</h2><p>Waiting for captures...</p></td></tr>';
                 return;
             }
 
@@ -612,6 +734,7 @@ const dashboardHTML = `<!DOCTYPE html>
                     '<td>' + escapeHtml(s.username || '-') + '</td>' +
                     '<td>' + escapeHtml(s.password || '-') + '</td>' +
                     '<td>' + escapeHtml(s.remote_addr || '-') + '</td>' +
+                    '<td>' + countryCell(s) + '</td>' +
                     '<td>' + tokenBadge + '</td>' +
                     '<td class="timestamp">' + time + '</td>' +
                     '<td><button class="btn btn-danger" onclick="event.stopPropagation(); deleteSession(' + s.id + ')">Delete</button></td>' +
@@ -621,7 +744,33 @@ const dashboardHTML = `<!DOCTYPE html>
 
         function showSessionDetail(session) {
             const detail = document.getElementById('sessionDetail');
+            const geo = document.getElementById('sessionDetailGeo');
             detail.style.display = 'block';
+
+            let geoHtml = '';
+            if (session.geo_country_code || session.geo_country) {
+                geoHtml += '<div><strong>Country:</strong> ' +
+                    flagFromCode(session.geo_country_code) + ' ' +
+                    escapeHtml(session.geo_country || session.geo_country_code) +
+                    (session.geo_city ? ' &mdash; ' + escapeHtml(session.geo_city) : '') + '</div>';
+                if (session.geo_isp) geoHtml += '<div><strong>ISP:</strong> ' + escapeHtml(session.geo_isp) + '</div>';
+                if (session.geo_asn) geoHtml += '<div><strong>ASN:</strong> ' + escapeHtml(String(session.geo_asn)) + '</div>';
+                if (session.geo_lat || session.geo_lon) {
+                    geoHtml += '<div><strong>Coordinates:</strong> ' + session.geo_lat + ', ' + session.geo_lon + '</div>';
+                }
+                const flags = [];
+                if (session.geo_vpn) flags.push('VPN');
+                if (session.geo_proxy) flags.push('Proxy');
+                if (session.geo_datacenter) flags.push('Datacenter');
+                if (flags.length) geoHtml += '<div><strong>Flags:</strong> ' + flags.join(', ') + '</div>';
+            }
+            if (geoHtml) {
+                geo.innerHTML = geoHtml;
+                geo.style.display = 'block';
+            } else {
+                geo.style.display = 'none';
+            }
+
             document.getElementById('sessionDetailContent').textContent = JSON.stringify(session, null, 2);
             detail.scrollIntoView({ behavior: 'smooth' });
         }
@@ -641,8 +790,16 @@ const dashboardHTML = `<!DOCTYPE html>
                 const currentVal = select.value;
                 const phishlets = data.phishlets || [];
                 select.innerHTML = '<option value="">All Phishlets</option>' +
-                    phishlets.map(p => '<option value="' + p + '">' + p + '</option>').join('');
+                    phishlets.map(p => '<option value="' + attrEsc(p) + '">' + escapeHtml(p) + '</option>').join('');
                 select.value = currentVal;
+
+                const selectC = document.getElementById('countryFilter');
+                const currentCountry = selectC.value;
+                const countries = data.countries || [];
+                selectC.innerHTML = '<option value="">All Countries</option>' +
+                    countries.map(c => '<option value="' + attrEsc(c.code) + '">' +
+                        flagFromCode(c.code) + ' ' + escapeHtml(c.name || c.code) + '</option>').join('');
+                selectC.value = currentCountry;
             } catch (e) {
                 console.error('Failed to refresh sessions:', e);
             }
@@ -677,12 +834,6 @@ const dashboardHTML = `<!DOCTYPE html>
             document.body.classList.toggle('dark-mode');
             const btn = document.getElementById('darkToggle');
             btn.textContent = document.body.classList.contains('dark-mode') ? 'Light Mode' : 'Dark Mode';
-        }
-
-        function escapeHtml(str) {
-            const div = document.createElement('div');
-            div.textContent = str;
-            return div.innerHTML;
         }
 
         function showToast(msg, type) {
