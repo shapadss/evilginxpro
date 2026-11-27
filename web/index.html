@@ -199,6 +199,49 @@
   font-size: 14px;
 }
 
+/* ---- Geo columns ---- */
+.badge-country {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 12px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+body.dark .badge-country {
+  background: #312e81;
+  color: #c7d2fe;
+}
+.geo-vpn, .geo-dc {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 700;
+}
+.geo-vpn { background: #fef3c7; color: #92400e; }
+.geo-dc { background: #e0e7ff; color: #3730a3; }
+body.dark .geo-vpn { background: #78350f; color: #fde68a; }
+body.dark .geo-dc { background: #1e1b4b; color: #c7d2fe; }
+.geo-none { color: #999; }
+.detail-panel .geo-lines {
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  line-height: 1.8;
+}
+body.dark .detail-panel .geo-lines {
+  background: #1e1b4b;
+  border-color: #312e81;
+}
+
 /* ---- Nav Tabs ---- */
 .nav-tabs {
   display: flex;
@@ -740,6 +783,9 @@ body.dark .terminal-wrap {
           <select id="filterPhishlet">
             <option value="">All Phishlets</option>
           </select>
+          <select id="filterCountry">
+            <option value="">All Countries</option>
+          </select>
           <label>From: <input type="date" id="filterDateFrom"></label>
           <label>To: <input type="date" id="filterDateTo"></label>
           <label><input type="checkbox" id="filterHasTokens"> Has Tokens</label>
@@ -778,6 +824,7 @@ body.dark .terminal-wrap {
                 <th>Username</th>
                 <th>Password</th>
                 <th>IP</th>
+                <th>Country</th>
                 <th>Device</th>
                 <th>Time</th>
                 <th>Tokens</th>
@@ -1107,6 +1154,51 @@ let timelineChartInstance = null;
 let phishletChartInstance = null;
 
 // ============================================================
+// Geo helpers
+// ============================================================
+function flagFromCode(cc) {
+  if (!cc || cc.length !== 2) return '';
+  cc = cc.toUpperCase();
+  const base = 0x1F1E6;
+  return String.fromCodePoint(
+    base + cc.charCodeAt(0) - 65,
+    base + cc.charCodeAt(1) - 65
+  );
+}
+
+// escapeHtml is for element text; attrEsc is for attribute values because
+// escapeHtml leaves double quotes untouched and would break title="".
+function escapeHtml(str) {
+  var div = document.createElement('div');
+  div.appendChild(document.createTextNode(str));
+  return div.innerHTML;
+}
+
+function attrEsc(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function countryCell(item) {
+  const cc = (item.geo_country_code || '').toUpperCase();
+  const name = item.geo_country || '';
+  if (!cc && !name) return '<span class="geo-none">-</span>';
+  const flag = flagFromCode(cc);
+  const label = name || cc;
+  let title = label;
+  if (item.geo_city) title += ' / ' + item.geo_city;
+  if (item.geo_isp) title += ' / ' + item.geo_isp;
+  let out = '<span class="badge-country" title="' + attrEsc(title) + '">' +
+    (flag ? flag + ' ' : '') + escapeHtml(label) + '</span>';
+  if (item.geo_vpn) out += '<span class="geo-vpn">VPN</span>';
+  if (item.geo_datacenter) out += '<span class="geo-dc">DC</span>';
+  return out;
+}
+
+// ============================================================
 // Navigation / Routing
 // ============================================================
 const sections = ['dashboard', 'phishlets', 'lures', 'campaigns', 'config', 'audit', 'terminal'];
@@ -1190,6 +1282,7 @@ function loadSessions() {
     allSessions = data;
     filteredSessions = data;
     populatePhishletFilter(data);
+    populateCountryFilter(data);
     renderSessions(data);
     updateCharts(data);
   }).catch(function(err) {
@@ -1214,6 +1307,23 @@ function populatePhishletFilter(data) {
   });
 }
 
+function populateCountryFilter(data) {
+  var sel = document.getElementById('filterCountry');
+  if (!sel) return;
+  var countries = {};
+  data.forEach(function(item) {
+    var cc = (item.geo_country_code || '').toUpperCase();
+    if (cc) countries[cc] = item.geo_country || cc;
+  });
+  sel.innerHTML = '<option value="">All Countries</option>';
+  Object.keys(countries).sort().forEach(function(cc) {
+    var opt = document.createElement('option');
+    opt.value = cc;
+    opt.textContent = flagFromCode(cc) + ' ' + countries[cc];
+    sel.appendChild(opt);
+  });
+}
+
 function renderSessions(data) {
   // Destroy existing DataTable
   if (dataTableInstance) {
@@ -1225,7 +1335,7 @@ function renderSessions(data) {
   tbody.innerHTML = '';
 
   if (!data || data.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:#999;">No sessions found</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:#999;">No sessions found</td></tr>';
     return;
   }
 
@@ -1282,6 +1392,11 @@ function renderSessions(data) {
     tr.setAttribute('data-create-time', item.create_time || 0);
     tr.setAttribute('data-body-tokens', JSON.stringify(item.body_tokens || {}));
     tr.setAttribute('data-http-tokens', JSON.stringify(item.http_tokens || {}));
+    tr.setAttribute('data-remote-addr', item.remote_addr || '');
+    tr.setAttribute('data-geo-lat', item.geo_lat || 0);
+    tr.setAttribute('data-geo-lon', item.geo_lon || 0);
+    tr.setAttribute('data-geo-country', item.geo_country || '');
+    tr.setAttribute('data-geo-cc', item.geo_country_code || '');
     tr.innerHTML =
       '<td><input type="checkbox" class="session-check" value="' + (item.id || '') + '"></td>' +
       '<td>' + (index + 1) + '</td>' +
@@ -1289,6 +1404,7 @@ function renderSessions(data) {
       '<td>' + escapeHtml(item.username || '') + '</td>' +
       '<td>' + passHTML + '</td>' +
       '<td>' + escapeHtml(item.remote_addr || '') + '</td>' +
+      '<td>' + countryCell(item) + '</td>' +
       '<td><i class="fa-solid ' + osIcon + '"></i> ' + os + '<br><i class="fa-brands ' + browserIcon + '"></i> ' + browser + '</td>' +
       '<td>' + timeStr + '</td>' +
       '<td>' + hasTokens + '</td>' +
@@ -1301,15 +1417,9 @@ function renderSessions(data) {
     lengthMenu: [5, 10, 25, 50, 100],
     responsive: true,
     columnDefs: [
-      { orderable: false, targets: [0, 9] }
+      { orderable: false, targets: [0, 10] }
     ]
   });
-}
-
-function escapeHtml(str) {
-  var div = document.createElement('div');
-  div.appendChild(document.createTextNode(str));
-  return div.innerHTML;
 }
 
 // ============================================================
@@ -1331,10 +1441,15 @@ function showSessionDetail(row) {
   var bodyTokens = JSON.parse(row.getAttribute('data-body-tokens') || '{}');
   var httpTokens = JSON.parse(row.getAttribute('data-http-tokens') || '{}');
 
+  var geoLat = parseFloat(row.getAttribute('data-geo-lat') || '0');
+  var geoLon = parseFloat(row.getAttribute('data-geo-lon') || '0');
+  var geoCountry = row.getAttribute('data-geo-country') || '';
+  var geoCC = row.getAttribute('data-geo-cc') || '';
+
   var detailTr = document.createElement('tr');
   detailTr.classList.add('detail-row');
   var detailTd = document.createElement('td');
-  detailTd.setAttribute('colspan', '10');
+  detailTd.setAttribute('colspan', '11');
 
   var timeStr = createTime ? new Date(createTime * 1000).toLocaleString() : 'N/A';
 
@@ -1349,6 +1464,34 @@ function showSessionDetail(row) {
 
   var html = '<div class="detail-panel">';
   html += '<h4>Session: ' + escapeHtml(sessionId) + '</h4>';
+
+  // Geo summary
+  if (geoCC || geoCountry || custom.geo_city_name || custom.geo_isp) {
+    html += '<div class="geo-lines">';
+    html += '<p><strong>Country:</strong> ' + flagFromCode(geoCC) + ' ' +
+            escapeHtml(geoCountry || geoCC || custom.geo_country_name || '-') + '</p>';
+    if (custom.geo_city_name) {
+      html += '<p><strong>City:</strong> ' + escapeHtml(custom.geo_city_name) + '</p>';
+    }
+    if (custom.geo_isp) {
+      html += '<p><strong>ISP:</strong> ' + escapeHtml(custom.geo_isp) + '</p>';
+    }
+    if (custom.geo_asn) {
+      html += '<p><strong>ASN:</strong> ' + escapeHtml(custom.geo_asn) + '</p>';
+    }
+    if (geoLat || geoLon) {
+      html += '<p><strong>Coordinates:</strong> ' + geoLat.toFixed(4) + ', ' + geoLon.toFixed(4) + '</p>';
+    }
+    var gflags = [];
+    if (custom.geo_vpn === 'true') gflags.push('VPN');
+    if (custom.geo_proxy === 'true') gflags.push('Proxy');
+    if (custom.geo_datacenter === 'true') gflags.push('Datacenter');
+    if (gflags.length) {
+      html += '<p><strong>Flags:</strong> ' + escapeHtml(gflags.join(', ')) + '</p>';
+    }
+    html += '</div>';
+  }
+
   html += '<p><strong>Phishlet:</strong> ' + escapeHtml(phishlet) + '</p>';
   html += '<p><strong>Landing URL:</strong> ' + escapeHtml(landingUrl) + '</p>';
   html += '<p><strong>User Agent:</strong> ' + escapeHtml(ua) + '</p>';
@@ -1517,6 +1660,7 @@ document.addEventListener('DOMContentLoaded', function() {
 // ============================================================
 function applySessionFilter() {
   var phishlet = document.getElementById('filterPhishlet').value;
+  var country = document.getElementById('filterCountry').value;
   var dateFrom = document.getElementById('filterDateFrom').value;
   var dateTo = document.getElementById('filterDateTo').value;
   var hasTokens = document.getElementById('filterHasTokens').checked;
@@ -1526,6 +1670,7 @@ function applySessionFilter() {
 
   filteredSessions = allSessions.filter(function(item) {
     if (phishlet && item.phishlet !== phishlet) return false;
+    if (country && (item.geo_country_code || '').toUpperCase() !== country) return false;
     if (item.create_time < fromTs || item.create_time > toTs) return false;
     if (hasTokens && (!item.tokens || Object.keys(item.tokens).length === 0)) return false;
     return true;
@@ -2274,43 +2419,42 @@ async function initMap() {
   setInterval(function() { loadVisitorMapData(dbMarker.getLatLng()); }, 10000);
 }
 
-function getIPsFromTable() {
-  var uniqueIPs = new Set();
+// Collect visitor coordinates straight from the table rows, which now carry
+// the geo values captured at session creation. No external geolocation call.
+function collectVisitorData() {
+  var out = [];
   $('#dataTable tbody tr').each(function() {
-    var ipCell = $(this).find('td').eq(5).text().trim(); // IP is now column 5 (0-indexed)
-    if (ipCell && ipCell.length > 5) {
-      uniqueIPs.add(ipCell);
-    }
+    var row = $(this);
+    if (row.hasClass('detail-row')) return;
+    var ip = row.attr('data-remote-addr') || '';
+    if (!ip) return;
+    var lat = parseFloat(row.attr('data-geo-lat'));
+    var lon = parseFloat(row.attr('data-geo-lon'));
+    if (isNaN(lat) || isNaN(lon) || (lat === 0 && lon === 0)) return;
+    out.push({
+      ip: ip,
+      country: row.attr('data-geo-country') || '',
+      lat: lat,
+      lng: lon
+    });
   });
-  return Array.from(uniqueIPs);
+  return out;
 }
 
 async function loadVisitorMapData(dbMarkerLatLng) {
-  var currentIPs = getIPsFromTable();
-  var visitorData = [];
+  var visitorData = collectVisitorData();
   visitorLocations = [];
 
-  for (var i = 0; i < currentIPs.length; i++) {
-    var ip = currentIPs[i];
-    try {
-      var response = await fetch('http://ip-api.com/json/' + ip + '?fields=status,country,lat,lon,query');
-      var geo = await response.json();
-
-      if (geo.status === 'success') {
-        var entry = { ip: geo.query, country: geo.country, lat: geo.lat, lng: geo.lon };
-        visitorData.push(entry);
-        visitorLocations.push([geo.lat, geo.lon]);
-
-        var now = Date.now();
-        if (!triggeredIPs[ip] || now - triggeredIPs[ip] > 120000) {
-          simulateMeteor(dbMarkerLatLng, { lat: geo.lat, lng: geo.lon });
-          triggeredIPs[ip] = now;
-        }
-      }
-    } catch (err) {
-      console.warn('Geo error:', err);
+  var now = Date.now();
+  visitorData.forEach(function(v) {
+    visitorLocations.push([v.lat, v.lng]);
+    var key = v.ip + '@' + v.lat.toFixed(4) + ',' + v.lng.toFixed(4);
+    if (!triggeredIPs[key] || now - triggeredIPs[key] > 120000) {
+      simulateMeteor(dbMarkerLatLng, { lat: v.lat, lng: v.lng });
+      triggeredIPs[key] = now;
     }
-  }
+  });
+
   updateMap(visitorData);
 }
 
