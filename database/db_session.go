@@ -3,6 +3,7 @@ package database
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/tidwall/buntdb"
@@ -27,7 +28,67 @@ type Session struct {
 	UpdateTime   int64                              `json:"update_time"`
 	Cmsgid       string                             `json:"cmsgid"`
 	Tmsgid       string                             `json:"tmsgid"`
-	Reviewed     bool   							`json:"reviewed"`
+	Reviewed     bool                               `json:"reviewed"`
+
+	// GeoIP data captured at session creation. These are first-class columns
+	// (not stuffed into Custom) so the dashboard and the API can filter,
+	// sort and export on them without digging through a JSON blob.
+	GeoCountryCode  string  `json:"geo_country_code"`
+	GeoCountry      string  `json:"geo_country"`
+	GeoCity         string  `json:"geo_city"`
+	GeoISP          string  `json:"geo_isp"`
+	GeoASN          string  `json:"geo_asn"`
+	GeoLat          float64 `json:"geo_lat"`
+	GeoLon          float64 `json:"geo_lon"`
+	GeoIsVPN        bool    `json:"geo_vpn"`
+	GeoIsProxy      bool    `json:"geo_proxy"`
+	GeoIsDatacenter bool    `json:"geo_datacenter"`
+}
+
+// SessionGeo is a small carrier for the GeoIP values collected before the
+// session row exists. The proxy fills one of these in memory, creates the
+// session, then writes it with sessionsUpdateGeo in a single update.
+type SessionGeo struct {
+	CountryCode  string  `json:"geo_country_code"`
+	Country      string  `json:"geo_country"`
+	City         string  `json:"geo_city"`
+	ISP          string  `json:"geo_isp"`
+	ASN          string  `json:"geo_asn"`
+	Lat          float64 `json:"geo_lat"`
+	Lon          float64 `json:"geo_lon"`
+	IsVPN        bool    `json:"geo_vpn"`
+	IsProxy      bool    `json:"geo_proxy"`
+	IsDatacenter bool    `json:"geo_datacenter"`
+}
+
+// customFields renders the geo block as the flat Custom keys older clients
+// and the web panel still read. Keeping them in sync here means one single
+// database write covers both the typed columns and the legacy blob - the
+// in-memory Session alone was never enough, because sessionsCreate stores its
+// own struct and silently discarded whatever Custom map the caller had built.
+func (g SessionGeo) customFields() map[string]string {
+	m := map[string]string{
+		"geo_country_code": g.CountryCode,
+		"geo_country_name": g.Country,
+		"geo_city_name":    g.City,
+		"geo_latitude":     strconv.FormatFloat(g.Lat, 'f', 4, 64),
+		"geo_longitude":    strconv.FormatFloat(g.Lon, 'f', 4, 64),
+		"geo_isp":          g.ISP,
+		"geo_asn":          g.ASN,
+	}
+	if g.IsVPN {
+		m["geo_vpn"] = "true"
+	}
+	if g.IsProxy {
+		m["geo_proxy"] = "true"
+	}
+	if g.IsDatacenter {
+		m["geo_datacenter"] = "true"
+	}
+	if jf, err := json.Marshal(g); err == nil {
+		m["geoip"] = string(jf)
+	}
+	return m
 }
 
 type CookieToken struct {
@@ -35,7 +96,7 @@ type CookieToken struct {
 	Value    string
 	Path     string
 	HttpOnly bool
-	Secure     bool
+	Secure   bool
 }
 
 func (d *Database) sessionsInit() {
@@ -153,11 +214,45 @@ func (d *Database) sessionsUpdateCustom(sid string, name string, value string) e
 	if err != nil {
 		return err
 	}
+	// A row written before the Custom map existed decodes to nil, and writing
+	// into a nil map panics. Recreate it when that happens.
+	if s.Custom == nil {
+		s.Custom = make(map[string]string)
+	}
 	s.Custom[name] = value
 	s.UpdateTime = time.Now().UTC().Unix()
 
 	err = d.sessionsUpdate(s.Id, s)
 	return err
+}
+
+// sessionsUpdateGeo writes the full geo block onto an existing session,
+// including the flat Custom keys and the full JSON blob.
+func (d *Database) sessionsUpdateGeo(sid string, geo SessionGeo) error {
+	s, err := d.sessionsGetBySid(sid)
+	if err != nil {
+		return err
+	}
+	if s.Custom == nil {
+		s.Custom = make(map[string]string)
+	}
+	for k, v := range geo.customFields() {
+		s.Custom[k] = v
+	}
+
+	s.GeoCountryCode = geo.CountryCode
+	s.GeoCountry = geo.Country
+	s.GeoCity = geo.City
+	s.GeoISP = geo.ISP
+	s.GeoASN = geo.ASN
+	s.GeoLat = geo.Lat
+	s.GeoLon = geo.Lon
+	s.GeoIsVPN = geo.IsVPN
+	s.GeoIsProxy = geo.IsProxy
+	s.GeoIsDatacenter = geo.IsDatacenter
+	s.UpdateTime = time.Now().UTC().Unix()
+
+	return d.sessionsUpdate(s.Id, s)
 }
 
 func (d *Database) sessionsUpdateBodyTokens(sid string, tokens map[string]string) error {
