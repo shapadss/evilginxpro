@@ -3,8 +3,9 @@ package database
 import (
 	"encoding/json"
 	"strconv"
-	"github.com/gorilla/websocket"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/tidwall/buntdb"
 )
@@ -191,6 +192,16 @@ func (d *Database) SetSessionCustom(sid string, name string, value string) error
 	return err
 }
 
+// SetSessionGeo persists the GeoIP data captured for a session, together with
+// the flat Custom keys and the JSON blob. Safe to call only after CreateSession
+// has succeeded, because the row must already exist.
+func (d *Database) SetSessionGeo(sid string, geo *SessionGeo) error {
+	if geo == nil {
+		return nil
+	}
+	return d.sessionsUpdateGeo(sid, *geo)
+}
+
 func (d *Database) SetSessionBodyTokens(sid string, tokens map[string]string) error {
 	err := d.sessionsUpdateBodyTokens(sid, tokens)
 	return err
@@ -270,18 +281,18 @@ func (d *Database) getPivot(t interface{}) string {
 }
 
 func (d *Database) GetSessionById(id int) (*Session, error) {
-    return d.sessionsGetById(id)
+	return d.sessionsGetById(id)
 }
 
 func (d *Database) MarkSessionReviewed(id int) error {
-    s, err := d.sessionsGetById(id)
-    if err != nil {
-        return err
-    }
-    // v7 FIX: the Reviewed field existed in the Session struct but was
-    // never set, so the panel's "mark reviewed" button only silently
-    // bumped the timestamp. Now it actually marks the session.
-    s.Reviewed = true
-    s.UpdateTime = time.Now().UTC().Unix()
-    return d.sessionsUpdate(id, s)
+	s, err := d.sessionsGetById(id)
+	if err != nil {
+		return err
+	}
+	// v7 FIX: the Reviewed field existed in the Session struct but was
+	// never set, so the panel's "mark reviewed" button only silently
+	// bumped the timestamp. Now it actually marks the session.
+	s.Reviewed = true
+	s.UpdateTime = time.Now().UTC().Unix()
+	return d.sessionsUpdate(id, s)
 }
